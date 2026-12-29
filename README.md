@@ -45,4 +45,4 @@ Kod jest prototypem badawczym i nie nadaje się do użycia produkcyjnego.
 
 ## Licencja
 
-GNU AGPL v3 lub nowsza, tak jak Open5GS (plik `LICENSE`). Autorzy oryginalnego kodu: projekt Open5GS. Zmiany w funkcji UPF: Bartosz Kralka, listopad 2026.
+Kod jest oparty na projekcie Open5GS (autor: Sukchan Lee i współtwórcy). Zmiany w funkcji UPF wprowadził Bartosz Kralka w listopadzie 2026 r. Całość jest dostępna na licencji GNU AGPL v3 lub nowszej (plik LICENSE), tak jak Open5GS
