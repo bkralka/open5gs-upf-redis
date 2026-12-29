@@ -1,0 +1,614 @@
+diff --git a/src/upf/context.c b/src/upf/context.c
+index 9350f54..6de81f4 100644
+--- a/src/upf/context.c
++++ b/src/upf/context.c
+@@ -219,6 +219,7 @@ int upf_sess_remove(upf_sess_t *sess)
+ {
+     ogs_assert(sess);
+ 
++    if (sess->lab_initial) ogs_pkbuf_free(sess->lab_initial);
+     upf_sess_urr_acc_remove_all(sess);
+ 
+     ogs_list_remove(&self.sess_list, sess);
+diff --git a/src/upf/context.h b/src/upf/context.h
+index 08cf996..fe92ecf 100644
+--- a/src/upf/context.h
++++ b/src/upf/context.h
+@@ -101,6 +101,8 @@ typedef struct upf_sess_urr_acc_s {
+ typedef struct upf_sess_s {
+     ogs_lnode_t     lnode;
+     ogs_pool_id_t   id;
++    bool lab_provisional;
++    ogs_pkbuf_t *lab_initial;
+     ogs_pool_id_t   *upf_n4_seid_node;  /* A node of UPF-N4-SEID */
+ 
+     ogs_pfcp_sess_t pfcp;
+diff --git a/src/upf/init.c b/src/upf/init.c
+index 85e7f9e..ebe66ec 100644
+--- a/src/upf/init.c
++++ b/src/upf/init.c
+@@ -21,6 +21,7 @@
+ #include "gtp-path.h"
+ #include "pfcp-path.h"
+ #include "metrics.h"
++#include "redis-snapshot.h"
+ 
+ static ogs_thread_t *thread;
+ static void upf_main(void *data);
+@@ -74,6 +75,7 @@ int upf_initialize(void)
+     rv = upf_gtp_open();
+     if (rv != OGS_OK) return rv;
+ 
++    lab_load();
+     thread = ogs_thread_create(upf_main, NULL);
+     if (!thread) return OGS_ERROR;
+ 
+diff --git a/src/upf/meson.build b/src/upf/meson.build
+index 8150068..1cbf173 100644
+--- a/src/upf/meson.build
++++ b/src/upf/meson.build
+@@ -68,6 +68,7 @@ libupf_sources = files('''
+     pfcp-path.c
+     n4-build.c
+     n4-handler.c
++    redis-snapshot.c
+ '''.split())
+ 
+ libtins_dep = dependency('libtins',
+@@ -92,6 +93,7 @@ libupf = static_library('upf',
+         libpfcp_dep,
+         libtun_dep,
+         libarp_nd_dep,
++        dependency('hiredis'),
+     ],
+     install : false)
+ 
+diff --git a/src/upf/n4-handler.c b/src/upf/n4-handler.c
+index 3eb0884..5679788 100644
+--- a/src/upf/n4-handler.c
++++ b/src/upf/n4-handler.c
+@@ -21,6 +21,7 @@
+ #include "pfcp-path.h"
+ #include "gtp-path.h"
+ #include "n4-handler.h"
++#include "redis-snapshot.h"
+ 
+ static void upf_n4_handle_create_urr(upf_sess_t *sess, ogs_pfcp_tlv_create_urr_t *create_urr_arr,
+                               uint8_t *cause_value, uint8_t *offending_ie_value)
+@@ -43,7 +44,7 @@ static void upf_n4_handle_create_urr(upf_sess_t *sess, ogs_pfcp_tlv_create_urr_t
+     }
+ }
+ 
+-void upf_n4_handle_session_establishment_request(
++bool upf_n4_handle_session_establishment_request(
+         upf_sess_t *sess, ogs_pfcp_xact_t *xact,
+         ogs_pfcp_session_establishment_request_t *req)
+ {
+@@ -60,7 +61,7 @@ void upf_n4_handle_session_establishment_request(
+ 
+     upf_metrics_inst_global_inc(UPF_METR_GLOB_CTR_SM_N4SESSIONESTABREQ);
+ 
+-    ogs_assert(xact);
++    ogs_assert(xact || (sess && sess->lab_provisional));
+     ogs_assert(req);
+ 
+     ogs_debug("Session Establishment Request");
+@@ -74,7 +75,7 @@ void upf_n4_handle_session_establishment_request(
+                 OGS_PFCP_CAUSE_MANDATORY_IE_MISSING, 0);
+         upf_metrics_inst_by_cause_add(OGS_PFCP_CAUSE_MANDATORY_IE_MISSING,
+                 UPF_METR_CTR_SM_N4SESSIONESTABFAIL, 1);
+-        return;
++        return false;
+     }
+ 
+     memset(&sereq_flags, 0, sizeof(sereq_flags));
+@@ -218,6 +219,7 @@ void upf_n4_handle_session_establishment_request(
+         }
+     }
+ 
++    if (!xact) return true; /* Local pilot: rules installed, no N4 transmission. */
+     if (restoration_indication == true ||
+         ogs_pfcp_self()->up_function_features.ftup == 0)
+         ogs_assert(OGS_OK ==
+@@ -228,18 +230,21 @@ void upf_n4_handle_session_establishment_request(
+             upf_pfcp_send_session_establishment_response(
+                 xact, sess, created_pdr, num_of_created_pdr));
+ 
+-    return;
++    upf_redis_snapshot(sess);
++    return true;
+ 
+ cleanup:
+     upf_metrics_inst_by_cause_add(cause_value,
+             UPF_METR_CTR_SM_N4SESSIONESTABFAIL, 1);
+     ogs_pfcp_sess_clear(&sess->pfcp);
++    if (!xact) return false;
+     ogs_pfcp_send_error_message(xact, sess ? sess->smf_n4_f_seid.seid : 0,
+             OGS_PFCP_SESSION_ESTABLISHMENT_RESPONSE_TYPE,
+             cause_value, offending_ie_value);
++    return false;
+ }
+ 
+-void upf_n4_handle_session_modification_request(
++bool upf_n4_handle_session_modification_request(
+         upf_sess_t *sess, ogs_pfcp_xact_t *xact,
+         ogs_pfcp_session_modification_request_t *req)
+ {
+@@ -251,7 +256,7 @@ void upf_n4_handle_session_modification_request(
+     uint8_t offending_ie_value = 0;
+     int i;
+ 
+-    ogs_assert(xact);
++    ogs_assert(xact || (sess && sess->lab_provisional));
+     ogs_assert(req);
+ 
+     ogs_debug("Session Modification Request");
+@@ -263,7 +268,7 @@ void upf_n4_handle_session_modification_request(
+         ogs_pfcp_send_error_message(xact, 0,
+                 OGS_PFCP_SESSION_MODIFICATION_RESPONSE_TYPE,
+                 OGS_PFCP_CAUSE_SESSION_CONTEXT_NOT_FOUND, 0);
+-        return;
++        return false;
+     }
+ 
+     for (i = 0; i < OGS_MAX_NUM_OF_PDR; i++) {
+@@ -425,6 +430,7 @@ void upf_n4_handle_session_modification_request(
+         }
+     }
+ 
++    if (!xact) return true; /* Local pilot: rules installed, no N4 transmission. */
+     if (ogs_pfcp_self()->up_function_features.ftup == 0)
+         ogs_assert(OGS_OK ==
+             upf_pfcp_send_session_modification_response(
+@@ -433,13 +439,16 @@ void upf_n4_handle_session_modification_request(
+         ogs_assert(OGS_OK ==
+             upf_pfcp_send_session_modification_response(
+                 xact, sess, created_pdr, num_of_created_pdr));
+-    return;
++    upf_redis_snapshot(sess);
++    return true;
+ 
+ cleanup:
+     ogs_pfcp_sess_clear(&sess->pfcp);
++    if (!xact) return false;
+     ogs_pfcp_send_error_message(xact, sess ? sess->smf_n4_f_seid.seid : 0,
+             OGS_PFCP_SESSION_MODIFICATION_RESPONSE_TYPE,
+             cause_value, offending_ie_value);
++    return false;
+ }
+ 
+ void upf_n4_handle_session_deletion_request(
+@@ -466,6 +475,7 @@ void upf_n4_handle_session_deletion_request(
+         upf_metrics_inst_by_dnn_add(sess->apn_dnn,
+                 UPF_METR_GAUGE_UPF_QOSFLOWS, -1);
+     }
++    upf_redis_forget(sess);
+     upf_sess_remove(sess);
+ }
+ 
+diff --git a/src/upf/n4-handler.h b/src/upf/n4-handler.h
+index 09a46b4..a1111dc 100644
+--- a/src/upf/n4-handler.h
++++ b/src/upf/n4-handler.h
+@@ -26,10 +26,10 @@
+ extern "C" {
+ #endif
+ 
+-void upf_n4_handle_session_establishment_request(
++bool upf_n4_handle_session_establishment_request(
+         upf_sess_t *sess, ogs_pfcp_xact_t *xact,
+         ogs_pfcp_session_establishment_request_t *req);
+-void upf_n4_handle_session_modification_request(
++bool upf_n4_handle_session_modification_request(
+         upf_sess_t *sess, ogs_pfcp_xact_t *xact,
+         ogs_pfcp_session_modification_request_t *req);
+ void upf_n4_handle_session_deletion_request(
+diff --git a/src/upf/pfcp-path.c b/src/upf/pfcp-path.c
+index 114e588..d6e7999 100644
+--- a/src/upf/pfcp-path.c
++++ b/src/upf/pfcp-path.c
+@@ -356,6 +356,10 @@ int upf_pfcp_send_session_report_request(
+     ogs_pfcp_header_t h;
+     ogs_pfcp_xact_t *xact = NULL;
+ 
++    if (sess && sess->lab_provisional) {
++        ogs_warn("LAB: report deferred until SMF re-establishes the PFCP session");
++        return OGS_OK;
++    }
+     upf_metrics_inst_global_inc(UPF_METR_GLOB_CTR_SM_N4SESSIONREPORT);
+ 
+     ogs_assert(sess);
+diff --git a/src/upf/pfcp-sm.c b/src/upf/pfcp-sm.c
+index 27499ef..9862aeb 100644
+--- a/src/upf/pfcp-sm.c
++++ b/src/upf/pfcp-sm.c
+@@ -24,6 +24,7 @@
+ 
+ #include "pfcp-path.h"
+ #include "n4-handler.h"
++#include "redis-snapshot.h"
+ 
+ static void pfcp_restoration(ogs_pfcp_node_t *node);
+ static void node_timeout(ogs_pfcp_xact_t *xact, void *data);
+@@ -264,18 +265,38 @@ void upf_pfcp_state_associated(ogs_fsm_t *s, upf_event_t *e)
+             ogs_pfcp_up_handle_association_setup_response(node, xact,
+                     &message->pfcp_association_setup_response);
+             break;
+-        case OGS_PFCP_SESSION_ESTABLISHMENT_REQUEST_TYPE:
++        case OGS_PFCP_SESSION_ESTABLISHMENT_REQUEST_TYPE: {
++            ogs_pkbuf_t *body = NULL;
++            if (lab_enabled()) {
++                upf_sess_t *first = ogs_list_first(&upf_self()->sess_list);
++                if (first && first->lab_provisional) {
++                    ogs_info("LAB_HANDOVER: replacing temporary forwarding state on live N4");
++                    upf_sess_remove(first);
++                }
++                lab_clear();
++                body = lab_copy_body(message);
++            }
+             sess = upf_sess_add_by_message(message);
+             if (sess)
+                 OGS_SETUP_PFCP_NODE(sess, node);
+-            upf_n4_handle_session_establishment_request(
+-                sess, xact, &message->pfcp_session_establishment_request);
++            if (upf_n4_handle_session_establishment_request(
++                    sess, xact, &message->pfcp_session_establishment_request) && body) {
++                if (sess->lab_initial) ogs_pkbuf_free(sess->lab_initial);
++                sess->lab_initial = body;
++            } else if (body) ogs_pkbuf_free(body);
+             break;
+-        case OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE:
+-            upf_n4_handle_session_modification_request(
+-                sess, xact, &message->pfcp_session_modification_request);
++        }
++        case OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE: {
++            ogs_pkbuf_t *body = lab_enabled() ? lab_copy_body(message) : NULL;
++            if (lab_enabled()) lab_clear();
++            if (upf_n4_handle_session_modification_request(
++                    sess, xact, &message->pfcp_session_modification_request) && body)
++                lab_save(sess, body);
++            if (body) ogs_pkbuf_free(body);
+             break;
++        }
+         case OGS_PFCP_SESSION_DELETION_REQUEST_TYPE:
++            if (lab_enabled()) lab_clear();
+             upf_n4_handle_session_deletion_request(
+                 sess, xact, &message->pfcp_session_deletion_request);
+             break;
+diff --git a/src/upf/redis-snapshot.c b/src/upf/redis-snapshot.c
+new file mode 100644
+index 0000000..947d5cd
+--- /dev/null
++++ b/src/upf/redis-snapshot.c
+@@ -0,0 +1,311 @@
++#define _GNU_SOURCE
++#include <arpa/inet.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <hiredis/hiredis.h>
++
++#include "redis-snapshot.h"
++
++static redisContext *connect_to_redis(void)
++{
++    const char *host = getenv("UPF_REDIS_HOST");
++    struct timeval timeout = { .tv_sec = 0, .tv_usec = 100000 };
++    redisContext *conn;
++
++    if (!host || !*host)
++        return NULL;
++
++    conn = redisConnectWithTimeout(host, 6379, timeout);
++    if (!conn || conn->err || redisSetTimeout(conn, timeout) != REDIS_OK) {
++        ogs_warn("UPF Redis lab: connection failed");
++        if (conn)
++            redisFree(conn);
++        return NULL;
++    }
++    return conn;
++}
++
++static bool session_key(char *key, size_t size, const upf_sess_t *sess)
++{
++    const ogs_ip_t *ip = &sess->smf_n4_f_seid.ip;
++    const char *pod = getenv("HOSTNAME");
++    char ipv4[INET_ADDRSTRLEN] = "-";
++    char ipv6[INET6_ADDRSTRLEN] = "-";
++    int written;
++
++    if ((!ip->ipv4 && !ip->ipv6) ||
++        (ip->ipv4 && !inet_ntop(AF_INET, &ip->addr, ipv4, sizeof(ipv4))) ||
++        (ip->ipv6 && !inet_ntop(AF_INET6, ip->addr6, ipv6, sizeof(ipv6)))) {
++        ogs_warn("UPF Redis lab: missing or invalid SMF F-SEID address");
++        return false;
++    }
++
++    written = snprintf(key, size, "upf-lab:%s:v2:%s|%s|%" PRIu64,
++            pod ? pod : "upf", ipv4, ipv6, sess->smf_n4_f_seid.seid);
++    return written > 0 && (size_t)written < size;
++}
++
++void upf_redis_snapshot(upf_sess_t *sess)
++{
++    redisContext *conn;
++    redisReply *reply;
++    ogs_pfcp_pdr_t *pdr;
++    ogs_pfcp_far_t *far;
++    char key[256];
++    char ue_ip[INET_ADDRSTRLEN] = "";
++    char *snapshot = NULL;
++    size_t length = 0;
++    FILE *stream;
++
++    if (!session_key(key, sizeof(key), sess))
++        return;
++    conn = connect_to_redis();
++    if (!conn)
++        return;
++    stream = open_memstream(&snapshot, &length);
++    if (!stream) {
++        ogs_warn("UPF Redis lab: snapshot allocation failed");
++        redisFree(conn);
++        return;
++    }
++    if (sess->ipv4)
++        inet_ntop(AF_INET, sess->ipv4->addr, ue_ip, sizeof(ue_ip));
++    fprintf(stream, "format=upf-lab-v2 ue_ipv4=%s upf_seid=%" PRIu64
++            " smf_seid=%" PRIu64 "\n", ue_ip, sess->upf_n4_seid,
++            sess->smf_n4_f_seid.seid);
++    ogs_list_for_each(&sess->pfcp.pdr_list, pdr) {
++        fprintf(stream, "pdr id=%u precedence=%u src_if=%u far=%u"
++                " has_f_teid=%u n3_teid=%u\n", (unsigned)pdr->id,
++                (unsigned)pdr->precedence, (unsigned)pdr->src_if,
++                pdr->far ? (unsigned)pdr->far->id : 0,
++                (unsigned)(pdr->f_teid_len > 0),
++                pdr->f_teid_len ? (unsigned)pdr->f_teid.teid : 0);
++    }
++    ogs_list_for_each(&sess->pfcp.far_list, far) {
++        fprintf(stream, "far id=%u action=%u dst_if=%u"
++                " has_outer_header=%u outer_teid=%u\n", (unsigned)far->id,
++                (unsigned)far->apply_action, (unsigned)far->dst_if,
++                (unsigned)(far->outer_header_creation_len > 0),
++                far->outer_header_creation_len ?
++                    (unsigned)far->outer_header_creation.teid : 0);
++    }
++    if (fclose(stream) != 0) {
++        free(snapshot);
++        redisFree(conn);
++        ogs_warn("UPF Redis lab: snapshot formatting failed");
++        return;
++    }
++    reply = redisCommand(conn, "SET %s %b", key, snapshot, length);
++    if (!reply || reply->type != REDIS_REPLY_STATUS)
++        ogs_warn("UPF Redis lab: snapshot write failed");
++    else
++        ogs_info("UPF Redis lab: saved %s", key);
++    if (reply)
++        freeReplyObject(reply);
++    free(snapshot);
++    redisFree(conn);
++}
++
++void upf_redis_forget(upf_sess_t *sess)
++{
++    redisContext *conn;
++    redisReply *reply;
++    char key[256];
++
++    if (!session_key(key, sizeof(key), sess))
++        return;
++    conn = connect_to_redis();
++    if (!conn)
++        return;
++    reply = redisCommand(conn, "DEL %s", key);
++    if (!reply || reply->type != REDIS_REPLY_INTEGER)
++        ogs_warn("UPF Redis lab: snapshot deletion failed");
++    if (reply)
++        freeReplyObject(reply);
++    redisFree(conn);
++}
++#include "n4-handler.h"
++
++/* Lab scope: one IPv4 PDU session, one Establishment followed by a FAR-only
++ * Modification. Redis lives in a trusted, isolated lab namespace. Each trial
++ * supplies its own key and the snapshot expires after 60 seconds. */
++bool lab_enabled(void)
++{
++    const char *run = getenv("UPF_LAB_TRIAL");
++    return run && *run && strlen(run) <= 64;
++}
++
++static void trial_key(char *key, size_t n)
++{
++    snprintf(key, n, "upf-lab:%s:pilot3:%s", getenv("HOSTNAME"), getenv("UPF_LAB_TRIAL"));
++}
++
++void lab_clear(void)
++{
++    char key[192];
++    trial_key(key, sizeof(key));
++    redisContext *c = connect_to_redis();
++    if (!c) return;
++    redisReply *r = redisCommand(c, "DEL %s", key);
++    if (r) freeReplyObject(r);
++    redisFree(c);
++}
++
++/* The encoder converts scalar IEs in place. Preserve the live message. */
++ogs_pkbuf_t *lab_copy_body(ogs_pfcp_message_t *message)
++{
++    ogs_pfcp_message_t *copy = ogs_malloc(sizeof(*copy));
++    if (!copy) return NULL;
++    memcpy(copy, message, sizeof(*copy));
++    ogs_pkbuf_t *body = ogs_pfcp_build_msg(copy);
++    ogs_free(copy);
++    return body;
++}
++
++static bool far_update_only(const uint8_t *p, size_t n)
++{
++    if (!n) return false;
++    while (n >= 4) {
++        size_t len = (p[2] << 8) | p[3];
++        if (((p[0] << 8) | p[1]) != OGS_PFCP_UPDATE_FAR_TYPE || len > n-4)
++            return false;
++        p += 4 + len;
++        n -= 4 + len;
++    }
++    return n == 0;
++}
++
++static ogs_pfcp_message_t *parse_body(ogs_pkbuf_t *body, bool initial)
++{
++    ogs_pfcp_message_t *m = ogs_calloc(1, sizeof(*m));
++    if (!m) return NULL;
++    int rv;
++    if (initial) {
++        m->h.type = OGS_PFCP_SESSION_ESTABLISHMENT_REQUEST_TYPE;
++        rv = ogs_tlv_parse_msg(&m->pfcp_session_establishment_request,
++                &ogs_pfcp_msg_desc_pfcp_session_establishment_request, body, OGS_TLV_MODE_T2_L2);
++    } else {
++        m->h.type = OGS_PFCP_SESSION_MODIFICATION_REQUEST_TYPE;
++        rv = ogs_tlv_parse_msg(&m->pfcp_session_modification_request,
++                &ogs_pfcp_msg_desc_pfcp_session_modification_request, body, OGS_TLV_MODE_T2_L2);
++    }
++    if (rv == OGS_OK) return m;
++    ogs_free(m);
++    return NULL;
++}
++
++void lab_save(upf_sess_t *s, ogs_pkbuf_t *mod)
++{
++    ogs_pkbuf_t *first = s->lab_initial;
++    s->lab_initial = NULL; /* A second modification is outside this experiment. */
++    if (!first) return;
++    ogs_pfcp_message_t *m = NULL;
++    ogs_pkbuf_t *resolved = NULL;
++    if (ogs_list_count(&upf_self()->sess_list) != 1 || !s->ipv4 || s->ipv6 ||
++            !far_update_only(mod->data, mod->len)) goto done;
++    m = parse_body(first, true);
++    if (!m) goto done;
++    ogs_pfcp_session_establishment_request_t *req = &m->pfcp_session_establishment_request;
++    if (!req->pdn_type.presence || req->pdn_type.u8 != OGS_PDU_SESSION_TYPE_IPV4)
++        goto done;
++    ogs_pfcp_f_teid_t assigned[OGS_MAX_NUM_OF_PDR];
++    bool have_ue_ip = false;
++    for (size_t i = 0; i < OGS_ARRAY_SIZE(req->create_pdr); i++) {
++        ogs_pfcp_tlv_create_pdr_t *create = &req->create_pdr[i];
++        if (!create->presence) break;
++        if (create->pdi.ue_ip_address.presence) {
++            ogs_pfcp_ue_ip_addr_t *ip = create->pdi.ue_ip_address.data;
++            if (ip && ip->ipv4 && ip->addr == s->ipv4->addr[0]) have_ue_ip = true;
++        }
++        if (!create->pdi.local_f_teid.presence) continue;
++        if (i >= OGS_ARRAY_SIZE(assigned)) goto done;
++        ogs_pfcp_pdr_t *p = ogs_pfcp_pdr_find(&s->pfcp, create->pdr_id.u16);
++        if (!p || p->f_teid.ch || !p->f_teid.ipv4 || !p->f_teid.teid ||
++                p->f_teid_len != 9) goto done;
++        assigned[i] = p->f_teid;
++        assigned[i].teid = htobe32(p->f_teid.teid);
++        create->pdi.local_f_teid.data = &assigned[i];
++        create->pdi.local_f_teid.len = p->f_teid_len;
++    }
++    if (!have_ue_ip) goto done;
++    req->pfcpsereq_flags.presence = 1;
++    ogs_pfcp_sereq_flags_t flags = { .value = req->pfcpsereq_flags.u8 };
++    flags.restoration_indication = 1;
++    req->pfcpsereq_flags.u8 = flags.value;
++    resolved = ogs_pfcp_build_msg(m);
++    if (!resolved || resolved->len > 8192 || mod->len > 8192) goto done;
++    /* Store both bodies in a single atomic SET, with their framing. */
++    size_t len = 2 + resolved->len + mod->len;
++    uint8_t *buf = ogs_malloc(len);
++    if (!buf) goto done;
++    buf[0] = resolved->len >> 8;
++    buf[1] = resolved->len & 255;
++    memcpy(buf+2, resolved->data, resolved->len);
++    memcpy(buf+2+resolved->len, mod->data, mod->len);
++    char key[192];
++    trial_key(key, sizeof(key));
++    redisContext *c = connect_to_redis();
++    if (c) {
++        redisReply *r = redisCommand(c, "SET %s %b EX 60", key, buf, len);
++        if (r && r->type == REDIS_REPLY_STATUS)
++            ogs_info("LAB_SAVED key=%s smf_seid=%" PRIu64, key, s->smf_n4_f_seid.seid);
++        if (r) freeReplyObject(r);
++        redisFree(c);
++    }
++    ogs_free(buf);
++done:
++    if (!resolved) ogs_warn("LAB: no eligible one-session forwarding snapshot");
++    if (resolved) ogs_pkbuf_free(resolved);
++    if (m) ogs_free(m);
++    ogs_pkbuf_free(first);
++}
++
++void lab_load(void)
++{
++    if (!lab_enabled()) return;
++    char key[192];
++    trial_key(key, sizeof(key));
++    redisContext *c = connect_to_redis();
++    if (!c) return;
++    redisReply *r = redisCommand(c, "GETDEL %s", key);
++    redisFree(c);
++    if (!r) return;
++    ogs_pkbuf_t *a = NULL, *b = NULL;
++    ogs_pfcp_message_t *ma = NULL, *mb = NULL;
++    if (r->type != REDIS_REPLY_STRING || r->len <= 2 || r->len > 16386) goto done;
++    const uint8_t *p = (uint8_t *)r->str;
++    size_t n = (p[0]<<8) | p[1];
++    if (!n || n > 8192 || n >= r->len-2 || r->len-2-n > 8192 ||
++            !far_update_only(p+2+n, r->len-2-n)) goto done;
++    const char *mode = getenv("UPF_LAB_MODE");
++    ogs_info("PAIR_READY key=%s mode=%s", key, mode ? mode : "unset");
++    if (!mode || strcmp(mode, "restore") != 0) goto done;
++    a = ogs_pkbuf_alloc(NULL, n);
++    b = ogs_pkbuf_alloc(NULL, r->len-2-n);
++    if (!a || !b) goto done;
++    ogs_pkbuf_put_data(a, p+2, n);
++    ogs_pkbuf_put_data(b, p+2+n, r->len-2-n);
++    ma = parse_body(a, true);
++    mb = parse_body(b, false);
++    if (!ma || !mb || !ogs_list_empty(&upf_self()->sess_list)) goto done;
++    upf_sess_t *s = upf_sess_add_by_message(ma);
++    if (!s) goto done;
++    s->lab_provisional = true;
++    if (upf_n4_handle_session_establishment_request(s, NULL, &ma->pfcp_session_establishment_request) &&
++        upf_n4_handle_session_modification_request(s, NULL, &mb->pfcp_session_modification_request)) {
++        ogs_info("LAB_APPLIED key=%s smf_seid=%" PRIu64 " pdr=%d far=%d", key,
++                s->smf_n4_f_seid.seid, ogs_list_count(&s->pfcp.pdr_list),
++                ogs_list_count(&s->pfcp.far_list));
++    } else {
++        ogs_error("LAB: local install failed; discarding temporary session");
++        upf_sess_remove(s);
++    }
++done:
++    if (ma) ogs_free(ma);
++    if (mb) ogs_free(mb);
++    if (a) ogs_pkbuf_free(a);
++    if (b) ogs_pkbuf_free(b);
++    freeReplyObject(r);
++}
++
+diff --git a/src/upf/redis-snapshot.h b/src/upf/redis-snapshot.h
+new file mode 100644
+index 0000000..0acc475
+--- /dev/null
++++ b/src/upf/redis-snapshot.h
+@@ -0,0 +1,14 @@
++#ifndef UPF_REDIS_SNAPSHOT_H
++#define UPF_REDIS_SNAPSHOT_H
++
++#include "context.h"
++
++void upf_redis_snapshot(upf_sess_t *sess);
++void upf_redis_forget(upf_sess_t *sess);
++
++bool lab_enabled(void);
++void lab_clear(void);
++ogs_pkbuf_t *lab_copy_body(ogs_pfcp_message_t *m);
++void lab_save(upf_sess_t *s, ogs_pkbuf_t *mod);
++void lab_load(void);
++#endif
